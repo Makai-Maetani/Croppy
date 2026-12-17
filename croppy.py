@@ -3,12 +3,14 @@
 import json, os, shutil, subprocess, sys, tempfile
 import tkinter as tk
 from tkinter import filedialog, messagebox
-from PIL import Image, ImageOps, ImageTk
+from PIL import Image, ImageDraw, ImageOps, ImageTk
 
 CONFIG = os.path.expanduser("~/.config/croppy/settings.json")
 DEFAULTS = {"mode": "copy", "crop_suffix": "_cropped", "old_suffix": "_old",
-            "trash": True, "close": False, "square": False}
+            "trash": True, "close": False, "square": False, "view": "classic",
+            "color": "#ffffff", "invert": False}
 TYPES = (".jpg", ".jpeg", ".png", ".bmp", ".webp", ".gif", ".tif", ".tiff")
+EDGE = 8  # room around the preview for handles
 PAD, GRAB = 16, 14  # canvas margin, handle grab distance (pixels)
 
 
@@ -65,13 +67,33 @@ def save_crop(img, path, box, s):
             os.remove(tmp)
 
 
+def load(path):
+    """Open an image the right way up, or raise ValueError."""
+    if os.path.splitext(path)[1].lower() not in TYPES:
+        raise ValueError("Unsupported file type.")
+    with Image.open(path) as f:
+        if getattr(f, "n_frames", 1) > 1:
+            raise ValueError("Animated or multi-page images aren't supported.")
+        img = ImageOps.exif_transpose(f)
+        img.load()
+    return img
+
+
+def offset(size, canvas):
+    """Where an image of this size sits when centered on the canvas."""
+    return (canvas[0] - size[0]) // 2, (canvas[1] - size[1]) // 2
+
+
 class App:
     def __init__(self, root):
         self.root, self.s = root, load_settings()
         self.img = self.path = self.drag = None
+        self.files = []
+        self.asking = False
         bar = tk.Frame(root, bg="#222", pady=8)
         bar.pack(side="bottom", fill="x")
         tk.Button(bar, text="Apply Crop", command=self.apply, padx=20).pack(side="left", expand=True, anchor="e", padx=6)
+        tk.Button(bar, text="Bulk Crop", command=self.bulk_menu, padx=20).pack(side="left", padx=6)
         tk.Button(bar, text="Settings", command=self.settings, padx=20).pack(side="left", expand=True, anchor="w", padx=6)
         self.cv = tk.Canvas(root, bg="#111", highlightthickness=0)
         self.cv.pack(fill="both", expand=True)
@@ -93,11 +115,47 @@ class App:
         self.cv.create_text(self.cv.winfo_width() // 2, self.cv.winfo_height() // 2,
                             text=text, fill="#ccc", font=("sans", 16), justify="center")
 
+    def ask(self, args, then, fallback):
+        """Run a zenity dialog without freezing the window."""
+        if self.asking:
+            return
+        if not shutil.which("zenity"):
+            result = fallback()
+            if result:
+                then(result)
+            return
+        self.asking = True
+        out = tempfile.TemporaryFile("w+")
+        proc = subprocess.Popen(["zenity", *args], stdout=out, stderr=subprocess.DEVNULL, text=True)
+
+        def wait():
+            if proc.poll() is None:
+                return self.root.after(100, wait)
+            self.asking = False
+            out.seek(0)
+            text = out.read().rstrip("\n")
+            out.close()
+            if proc.returncode == 0 and text:
+                then(text)
+
+        wait()
+
+    def pick(self, then, multiple=False, folder=False):
+        args = ["--file-selection", "--title=Choose"]
+        types = [("Images", " ".join(f"*{t} *{t.upper()}" for t in TYPES))]
+        if folder:
+            args.append("--directory")
+            fallback = filedialog.askdirectory
+        else:
+            args.append("--file-filter=Images | " + types[0][1])
+            fallback = lambda: (filedialog.askopenfilenames if multiple
+                                else filedialog.askopenfilename)(filetypes=types)
+        if multiple:
+            args += ["--multiple", "--separator=\n"]
+        self.ask(args, then, fallback)
+
     def choose(self):
-        patterns = " ".join(f"*{t} *{t.upper()}" for t in TYPES)
-        path = filedialog.askopenfilename(filetypes=[("Images", patterns)])
-        if path:
-            self.open(path)
+        self.pick(self.open)
 
     def enable_drop(self):
         try:
@@ -112,23 +170,126 @@ class App:
 
     def dropped(self, data):
         paths = self.root.tk.splitlist(data)
-        if paths:  # open after the drop finishes, so the file manager isn't stuck
+        # open after the drop finishes, so the file manager isn't stuck
+        if len(paths) == 1 and not os.path.isdir(paths[0]):
             self.root.after(10, self.open, paths[0])
+        elif paths:
+            self.root.after(10, self.open_bulk, paths)
         return "copy"
+
+    def bulk_menu(self):
+        menu = tk.Menu(self.root, tearoff=0)
+        menu.add_command(label="Choose images...", command=self.bulk_files)
+        menu.add_command(label="Choose a folder...", command=self.bulk_folder)
+        try:
+            menu.tk_popup(*self.root.winfo_pointerxy())
+        finally:
+            menu.grab_release()  # otherwise the menu can block clicks
+
+    def bulk_files(self):
+        self.pick(lambda r: self.open_bulk(r.split("\n") if isinstance(r, str) else r),
+                  multiple=True)
+
+    def bulk_folder(self):
+        self.pick(lambda r: self.open_bulk([r]), folder=True)
+
+    def open_bulk(self, paths):
+        found = []
+        made = (self.s["crop_suffix"], self.s["old_suffix"])
+        for p in paths:
+            if os.path.isdir(p):  # skip files Croppy made earlier
+                found += [os.path.join(p, n) for n in sorted(os.listdir(p))
+                          if os.path.splitext(n)[1].lower() in TYPES
+                          and not os.path.splitext(n)[0].endswith(made)]
+            else:
+                found.append(p)
+        files, bad = [], 0
+        for p in dict.fromkeys(os.path.realpath(f) for f in found):
+            try:
+                files.append((p, load(p).size))  # one at a time to save RAM
+            except Exception:
+                bad += 1
+            self.root.title(f"Loading {len(files)}... - Croppy")
+            self.root.update_idletasks()
+        if not files:
+            self.root.title("Croppy")
+            return messagebox.showerror("Bulk crop", "No images could be opened.")
+        size = tuple(max(f[1][i] for f in files) for i in (0, 1))
+        # Preview blends up to 20 images; all of them still get cropped.
+        sample = files[::-(-len(files) // 20)]
+        mix = Image.new("RGB", size)
+        for n, (p, dims) in enumerate(sample, 1):
+            layer = Image.new("RGB", size)
+            layer.paste(load(p).convert("RGB"), offset(dims, size))
+            mix = Image.blend(mix, layer, 1 / n)
+        self.files, self.img, self.path = files, mix, None
+        note = f", {bad} skipped" if bad else ""
+        self.root.title(f"Bulk: {len(files)} images{note} - Croppy")
+        self.reset()
+        self.rescale()
+
+    def apply_bulk(self):
+        count = len(self.files)
+        msg = f"Crop {count} images?"
+        if len({f[1] for f in self.files}) > 1:
+            msg += "\n\nSizes differ. They are centered, so check the results."
+        if self.s["mode"] == "replace":
+            msg += "\n\nOriginals will be replaced" + (
+                " (moved to Trash)." if self.s["trash"] else " and permanently deleted.")
+        if not messagebox.askokcancel("Bulk crop", msg):
+            return
+        done, same, failed = 0, 0, []
+        x1, y1, x2, y2 = self.box
+        for n, (path, _) in enumerate(self.files, 1):
+            self.root.title(f"Cropping {n}/{count} - Croppy")
+            self.root.update_idletasks()
+            try:
+                img = load(path)
+                (w, h), (ox, oy) = img.size, offset(img.size, self.img.size)
+                box = (max(x1 - ox, 0), max(y1 - oy, 0), min(x2 - ox, w), min(y2 - oy, h))
+                if box[0] >= box[2] or box[1] >= box[3]:
+                    raise ValueError("outside the crop box")
+                if box == (0, 0, w, h):
+                    same += 1
+                    continue
+                save_crop(img, path, box, self.s)
+                done += 1
+            except Exception as e:
+                failed.append(f"{os.path.basename(path)}: {e}")
+        report = f"Cropped {done} of {count}."
+        if same:
+            report += f"\n{same} needed no change."
+        if failed:
+            report += "\n\nFailed:\n" + "\n".join(failed[:8])
+        messagebox.showinfo("Bulk crop", report)
+        if self.s["close"]:
+            return self.root.destroy()
+        self.img, self.files = None, []
+        self.root.title("Croppy")
+        self.welcome()
+
+    def uninstall(self):
+        if not messagebox.askokcancel("Uninstall Croppy",
+                "Remove Croppy from this computer?\nYour photos are not touched."):
+            return
+        try:
+            subprocess.run(["pkexec", "apt-get", "remove", "-y", "croppy"],
+                           check=True, capture_output=True)
+        except Exception:
+            return messagebox.showerror("Not uninstalled",
+                                        "Run this in a terminal:\nsudo apt remove croppy")
+        shutil.rmtree(os.path.dirname(CONFIG), ignore_errors=True)
+        messagebox.showinfo("Croppy", "Croppy was uninstalled.")
+        self.root.destroy()
 
     def open(self, path):
         path = os.path.realpath(path)
         try:
-            if os.path.splitext(path)[1].lower() not in TYPES:
-                raise ValueError("Unsupported file type.")
-            with Image.open(path) as f:
-                if getattr(f, "n_frames", 1) > 1:
-                    raise ValueError("Animated or multi-page images aren't supported.")
-                img = ImageOps.exif_transpose(f)  # respect phone rotation
-                img.load()
+            img = load(path)
         except Exception as e:
             messagebox.showerror("Can't open image", str(e))
             return False
+        self.files = []
         self.img, self.path = img, path
         self.root.title(f"{os.path.basename(path)} - Croppy")
         self.reset()
@@ -170,15 +331,29 @@ class App:
         area = tuple(round(v * self.k) for v in self.box)
         view = self.dim.copy()
         view.paste(self.bright.crop(area), area[:2])
-        self.photo = ImageTk.PhotoImage(view)
+        full = Image.new("RGB", (view.width + 2 * EDGE, view.height + 2 * EDGE), "#111111")
+        full.paste(view, (EDGE, EDGE))
+        mask = Image.new("L", full.size)
+        pen = ImageDraw.Draw(mask)
+        x1, y1, x2, y2 = [v + EDGE for v in area]
+        pen.rectangle((x1, y1, x2, y2), outline=255, width=2)
+        if self.s["view"] == "grid":
+            i, j = min(28, (x2 - x1) // 3), min(28, (y2 - y1) // 3)
+            for x in (x1 + i, x2 - i):
+                pen.line((x, y1, x, y2), fill=255)
+            for y in (y1 + j, y2 - j):
+                pen.line((x1, y, x2, y), fill=255)
+        else:
+            mx, my = (x1 + x2) // 2, (y1 + y2) // 2
+            for x in (x1, mx, x2):
+                for y in (y1, my, y2):
+                    if (x, y) != (mx, my):
+                        pen.rectangle((x - 5, y - 5, x + 5, y + 5), fill=255)
+        ink = ImageOps.invert(full) if self.s["invert"] else self.s["color"]
+        full.paste(ink, (0, 0), mask)
+        self.photo = ImageTk.PhotoImage(full)
         self.cv.delete("all")
-        self.cv.create_image(self.ox, self.oy, image=self.photo, anchor="nw")
-        x1, y1, x2, y2 = self.screen_box()
-        self.cv.create_rectangle(x1, y1, x2, y2, outline="white", width=2)
-        for x in (x1, (x1 + x2) / 2, x2):
-            for y in (y1, (y1 + y2) / 2, y2):
-                if (x, y) != ((x1 + x2) / 2, (y1 + y2) / 2):
-                    self.cv.create_rectangle(x - 5, y - 5, x + 5, y + 5, fill="white", outline="#333")
+        self.cv.create_image(self.ox - EDGE, self.oy - EDGE, image=self.photo, anchor="nw")
 
     def hit(self, x, y):
         """Which part of the box is under the pointer: n/s/e/w combo or 'move'."""
@@ -241,6 +416,8 @@ class App:
     def apply(self):
         if not self.img:
             return
+        if self.files:
+            return self.apply_bulk()
         if self.box == [0, 0, *self.img.size]:
             self.root.title("Drag a side of the box first - Croppy")
             return
@@ -278,6 +455,27 @@ class App:
         add(tk.Checkbutton(win, text="Close after applying", variable=v["close"]))
         add(tk.Checkbutton(win, text="Lock crop box to a square", variable=v["square"]))
 
+        add(tk.Label(win, text="Crop box style:"))
+        for value, text in (("classic", "Handles"), ("grid", "Corner squares")):
+            add(tk.Radiobutton(win, text=text, variable=v["view"], value=value))
+
+        def set_color(value):
+            if value.startswith("rgb"):  # zenity format: rgb(r,g,b)
+                nums = value[value.index("(") + 1:value.index(")")].split(",")
+                value = "#%02x%02x%02x" % tuple(int(n) for n in nums[:3])
+            v["color"].set(value)
+            swatch.config(bg=value)
+
+        def pick_color():
+            from tkinter import colorchooser
+            self.ask(["--color-selection", "--color=" + v["color"].get()], set_color,
+                     lambda: colorchooser.askcolor(v["color"].get(), parent=win)[1])
+
+        add(tk.Label(win, text="Crop tool color (click to change):"))
+        swatch = tk.Button(win, bg=v["color"].get(), width=8, command=pick_color)
+        add(swatch)
+        add(tk.Checkbutton(win, text="Invert colors under the crop tool", variable=v["invert"]))
+
         def done():
             new = {k: var.get() for k, var in v.items()}
             for k in ("crop_suffix", "old_suffix"):
@@ -292,10 +490,11 @@ class App:
                 messagebox.showerror("Settings not saved", str(e), parent=win)
             if relock:
                 self.reset()
-                self.draw()
+            self.draw()
             win.destroy()
 
         tk.Button(win, text="Save", command=done).pack(pady=(10, 0))
+        tk.Button(win, text="Uninstall Croppy", fg="#b00", command=self.uninstall).pack(pady=(14, 0))
 
 
 def main():

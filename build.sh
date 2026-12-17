@@ -1,8 +1,8 @@
 #!/bin/sh
-# Build the .deb:  ./build.sh 1.0.0
+# Build the .deb:  ./build.sh 1.0.2
 set -e
 cd "$(dirname "$0")"
-V=${1:-1.0.0}
+V=${1:-1.0.2}
 D=$(mktemp -d)
 chmod 755 "$D"
 install -Dm755 croppy.py "$D/usr/bin/croppy"
@@ -14,7 +14,7 @@ Package: croppy
 Version: $V
 Architecture: all
 Maintainer: Mak
-Depends: python3, python3-tk, python3-pil, python3-pil.imagetk, tkdnd, libglib2.0-bin
+Depends: python3, python3-tk, python3-pil, python3-pil.imagetk, tkdnd, zenity, libglib2.0-bin, pkexec | policykit-1
 Section: graphics
 Priority: optional
 Description: Lightweight photo cropper
