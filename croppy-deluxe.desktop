@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Croppy Deluxe
+Comment=Crop and draw on photos
+Exec=croppy-deluxe %f
+Icon=croppy-deluxe
+Terminal=false
+Categories=Graphics;
+MimeType=image/jpeg;image/png;image/bmp;image/webp;image/gif;image/tiff;
+StartupWMClass=CroppyDeluxe
